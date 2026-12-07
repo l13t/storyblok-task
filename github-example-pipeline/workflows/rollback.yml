@@ -1,0 +1,97 @@
+# Manual rollback: publishes the manifests of an earlier release again, as a new version.
+# For problems found after a release was promoted; during a canary Flagger rolls back itself.
+#
+# The old release holds exact image digests and its own config, so this can never deploy the
+# broken image again (the old incident). It goes through the canary like any release: an old
+# version can also be bad against today's data. The database is not rolled back; migrations
+# only add things, so old code still works.
+
+name: rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release to go back to, for example 1.0.1796300000 (see the summary of that deploy run)"
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: prod-release
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-central-1
+
+jobs:
+  rollback:
+    name: rollback
+    runs-on: ubuntu-latest
+    environment: prod
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_RELEASE_ROLE_ARN }}
+          role-session-name: release-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+        id: ecr
+
+      # Tools and versions come from .tool-versions. The action checks the signature of mise itself;
+      # mise checks the checksums and signatures of each tool where the project publishes them.
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.11.15
+          install_args: flux2 cosign kustomize awscli jq
+
+      - name: Get the old release
+        id: images
+        env:
+          REPO: ${{ steps.ecr.outputs.registry }}/cloudnova/manifests
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^1\.0\.[0-9]+$ ]] || { echo "::error::bad version"; exit 1; }
+          digest=$(aws ecr describe-images --repository-name cloudnova/manifests \
+            --image-ids imageTag="$VERSION" --query 'imageDetails[0].imageDigest' --output text)
+          cosign verify "$REPO@$digest" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "^https://github\.com/$GITHUB_REPOSITORY/\.github/workflows/(deploy|rollback)\.yml@refs/heads/main$" >/dev/null
+          rm -rf k8s && mkdir k8s
+          flux pull artifact "oci://$REPO@$digest" --output k8s
+          for svc in api worker; do
+            image=$(kustomize build "k8s/apps/$svc" | grep -oE "cloudnova/$svc@sha256:[0-9a-f]{64}" | head -1)
+            [[ -n "$image" ]] || { echo "::error::no $svc digest in release $VERSION"; exit 1; }
+            echo "$svc=${image##*@}" >> "$GITHUB_OUTPUT"
+          done
+
+      # The version must always grow: Flux takes the highest one. Deploy and rollback both
+      # use the clock, so a rollback (old content, new version) wins too.
+      - name: Publish and sign
+        id: publish
+        env:
+          REPO: ${{ steps.ecr.outputs.registry }}/cloudnova/manifests
+        run: |
+          version="1.0.$(date +%s)"
+          digest=$(flux push artifact "oci://$REPO:$version" --path=k8s \
+            --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --revision="$GITHUB_REF_NAME@sha1:$GITHUB_SHA" --output json | jq -r .digest)
+          cosign sign --yes "$REPO@$digest"
+          echo "Release \`$version\` (\`$digest\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Wait for the rollout
+        env:
+          AMP_ENDPOINT: ${{ vars.AMP_ENDPOINT }}
+          API_DIGEST: ${{ steps.images.outputs.api }}
+          WORKER_DIGEST: ${{ steps.images.outputs.worker }}
+        run: .github/scripts/wait-rollout.sh

@@ -1,0 +1,42 @@
+# Starts and stops app nodes to match the pods.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: karpenter
+  namespace: kube-system
+spec:
+  interval: 1h
+  url: oci://public.ecr.aws/karpenter/karpenter
+  ref:
+    tag: 1.15.3
+  layerSelector:
+    mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
+    operation: copy
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: karpenter
+  namespace: kube-system
+spec:
+  interval: 1h
+  chartRef:
+    kind: OCIRepository
+    name: karpenter
+  install:
+    crds: CreateReplace
+  upgrade:
+    crds: CreateReplace
+  values:
+    replicas: 2
+    serviceAccount:
+      name: karpenter
+    settings:
+      clusterName: ${CLUSTER_NAME}
+      interruptionQueue: ${KARPENTER_QUEUE}
+    nodeSelector:
+      cloudnova.dev/pool: platform
+    controller:
+      resources:
+        requests: {cpu: 500m, memory: 1Gi}
+        limits: {memory: 1Gi}

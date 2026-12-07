@@ -1,0 +1,211 @@
+# Release pipeline. GitHub never talks to the cluster: it publishes signed manifests to ECR,
+# and Flux inside the cluster pulls them.
+#
+#   build (api, worker)   docker build -> trivy scan -> push to ECR (immutable tag = commit SHA)
+#     |
+#   release               put the image digests into k8s/, push k8s/ to ECR, sign it
+#     |
+#   Flux                  checks the signature, then: migration -> api canary -> worker canary
+#     |
+#   watch                 read the metrics until both versions are promoted or rolled back
+#
+# Rollback is automatic and happens in the cluster (Flagger): the old version never stops
+# during a canary, so traffic just goes back to it. Git and ECR still hold the rejected
+# release, so fix it or revert it; Flagger will not try the same version again.
+#
+# Migrations only add things that old code can ignore (expand). Dropping or renaming a
+# column (contract) ships in a later release.
+#
+# app/api and app/worker (with Dockerfiles) are not part of this repository snapshot.
+#
+# No AWS secrets. Two OIDC roles: build (main branch, push images) and release
+# (environment prod, publish manifests and read metrics). Signing uses the workflow identity.
+
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/**"
+      - "k8s/**"
+  workflow_dispatch:
+
+permissions: {}
+
+# One release at a time; rollback.yml uses the same group. Never cancel: the run would
+# stop watching a canary that is still going.
+concurrency:
+  group: prod-release
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: eu-central-1
+
+jobs:
+  build:
+    name: build ${{ matrix.service }}
+    runs-on: ubuntu-latest
+    # No `environment:` on purpose: the build role trusts the main-branch subject only.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write # OIDC token for the build role (ECR push)
+    strategy:
+      fail-fast: true
+      matrix:
+        service: [api, worker]
+    env:
+      REPO_NAME: cloudnova/${{ matrix.service }}
+      TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Tools and versions come from .tool-versions. The action checks the signature of mise itself;
+      # mise checks the checksums and signatures of each tool where the project publishes them.
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.11.15
+          install_args: awscli trivy syft
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_BUILD_ROLE_ARN }}
+          role-session-name: build-${{ matrix.service }}-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+      # ECR tags are immutable, so a re-run of the same commit cannot push again.
+      # The image for this SHA already passed the scan, reuse it.
+      - name: Image already pushed?
+        id: exists
+        run: |
+          if aws ecr describe-images --repository-name "$REPO_NAME" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "found=true" >> "$GITHUB_OUTPUT"
+            echo "Image $REPO_NAME:$TAG already in ECR, skipping build." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.exists.outputs.found == 'false'
+
+      # Build into the local Docker daemon first: nothing reaches ECR before the scan passes.
+      - name: Build
+        if: steps.exists.outputs.found == 'false'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: app/${{ matrix.service }}
+          file: app/${{ matrix.service }}/Dockerfile
+          platforms: linux/amd64 # must match the app NodePool
+          load: true
+          push: false
+          provenance: false
+          tags: ${{ steps.ecr.outputs.registry }}/${{ env.REPO_NAME }}:${{ env.TAG }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+      # ignore-unfixed: fail on what we can fix by bumping a base image or package,
+      # not on CVEs with no patch available yet.
+      - name: Trivy image scan
+        if: steps.exists.outputs.found == 'false'
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.REPO_NAME }}:${{ env.TAG }}
+        run: trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 "$IMAGE"
+
+      - name: Push and capture digest
+        id: push
+        if: steps.exists.outputs.found == 'false'
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.REPO_NAME }}:${{ env.TAG }}
+        run: |
+          docker push "$IMAGE"
+          digest=$(docker inspect --format='{{index .RepoDigests 0}}' "$IMAGE")
+          echo "digest=${digest##*@}" >> "$GITHUB_OUTPUT"
+          echo "Pushed \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: SBOM
+        if: steps.exists.outputs.found == 'false'
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ env.REPO_NAME }}:${{ env.TAG }}
+        run: syft "$IMAGE" --output spdx-json=sbom.spdx.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.exists.outputs.found == 'false'
+        with:
+          name: sbom-${{ matrix.service }}.spdx.json
+          path: sbom.spdx.json
+
+  release:
+    name: release
+    needs: build
+    runs-on: ubuntu-latest
+    environment: prod
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write # AWS role and signing identity
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_RELEASE_ROLE_ARN }}
+          role-session-name: release-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+        id: ecr
+
+      # Tools and versions come from .tool-versions. The action checks the signature of mise itself;
+      # mise checks the checksums and signatures of each tool where the project publishes them.
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.11.15
+          install_args: flux2 cosign kustomize awscli jq
+
+      - name: Put the image digests into the manifests
+        id: images
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          for svc in api worker; do
+            digest=$(aws ecr describe-images --repository-name "cloudnova/$svc" \
+              --image-ids imageTag="$GITHUB_SHA" --query 'imageDetails[0].imageDigest' --output text)
+            echo "$svc=$digest" >> "$GITHUB_OUTPUT"
+            (cd "k8s/apps/$svc" && kustomize edit set image "cloudnova/$svc=$REGISTRY/cloudnova/$svc@$digest")
+            if [[ "$svc" == worker ]]; then
+              (cd k8s/apps/migrations && kustomize edit set image "cloudnova/worker=$REGISTRY/cloudnova/worker@$digest")
+            fi
+          done
+
+      # The version must always grow: Flux takes the highest one. Deploy and rollback both
+      # use the clock, so a rollback (old content, new version) wins too.
+      - name: Publish and sign
+        id: publish
+        env:
+          REPO: ${{ steps.ecr.outputs.registry }}/cloudnova/manifests
+        run: |
+          version="1.0.$(date +%s)"
+          digest=$(flux push artifact "oci://$REPO:$version" --path=k8s \
+            --source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --revision="$GITHUB_REF_NAME@sha1:$GITHUB_SHA" --output json | jq -r .digest)
+          cosign sign --yes "$REPO@$digest"
+          echo "Release \`$version\` (\`$digest\`)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Wait for the rollout
+        env:
+          AMP_ENDPOINT: ${{ vars.AMP_ENDPOINT }}
+          API_DIGEST: ${{ steps.images.outputs.api }}
+          WORKER_DIGEST: ${{ steps.images.outputs.worker }}
+        run: .github/scripts/wait-rollout.sh

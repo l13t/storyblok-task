@@ -1,0 +1,75 @@
+# Canary checks. They look only at the pods of the new version: at 10% of traffic an
+# 8% error rate would be 0.8% overall and nobody would notice. Primary pods are named
+# <app>-primary-..., so the pod pattern below does not match them.
+# Share of 5xx answers, percent. No traffic gives no value, which fails the check.
+apiVersion: flagger.app/v1beta1
+kind: MetricTemplate
+metadata:
+  name: error-rate
+  namespace: flagger-system
+spec:
+  provider:
+    type: prometheus
+    address: http://prometheus-operated.monitoring:9090
+  query: |
+    100 * (
+      (sum(rate(http_requests_total{namespace="{{ namespace }}",pod=~"{{ target }}-[^-]+-[^-]+",code=~"5.."}[{{ interval }}])) or on() vector(0))
+      / sum(rate(http_requests_total{namespace="{{ namespace }}",pod=~"{{ target }}-[^-]+-[^-]+"}[{{ interval }}]))
+    )
+---
+# 99% of requests are faster than this, seconds.
+apiVersion: flagger.app/v1beta1
+kind: MetricTemplate
+metadata:
+  name: latency-p99
+  namespace: flagger-system
+spec:
+  provider:
+    type: prometheus
+    address: http://prometheus-operated.monitoring:9090
+  query: |
+    histogram_quantile(0.99, sum by (le) (
+      rate(http_request_duration_seconds_bucket{namespace="{{ namespace }}",pod=~"{{ target }}-[^-]+-[^-]+"}[{{ interval }}])
+    ))
+---
+# Requests seen. Too few requests prove nothing.
+apiVersion: flagger.app/v1beta1
+kind: MetricTemplate
+metadata:
+  name: request-count
+  namespace: flagger-system
+spec:
+  provider:
+    type: prometheus
+    address: http://prometheus-operated.monitoring:9090
+  query: |
+    sum(increase(http_requests_total{namespace="{{ namespace }}",pod=~"{{ target }}-[^-]+-[^-]+"}[{{ interval }}]))
+---
+# Container restarts. Catches crashes that never report a 5xx.
+apiVersion: flagger.app/v1beta1
+kind: MetricTemplate
+metadata:
+  name: restarts
+  namespace: flagger-system
+spec:
+  provider:
+    type: prometheus
+    address: http://prometheus-operated.monitoring:9090
+  query: |
+    sum(increase(kube_pod_container_status_restarts_total{namespace="{{ namespace }}",pod=~"{{ target }}-[^-]+-[^-]+"}[{{ interval }}])) or on() vector(0)
+---
+# Share of failed jobs, percent. An idle worker gives no value, which fails the check.
+apiVersion: flagger.app/v1beta1
+kind: MetricTemplate
+metadata:
+  name: job-failure-rate
+  namespace: flagger-system
+spec:
+  provider:
+    type: prometheus
+    address: http://prometheus-operated.monitoring:9090
+  query: |
+    100 * (
+      (sum(rate(jobs_failed_total{namespace="{{ namespace }}",pod=~"{{ target }}-[^-]+-[^-]+"}[{{ interval }}])) or on() vector(0))
+      / (sum(rate(jobs_processed_total{namespace="{{ namespace }}",pod=~"{{ target }}-[^-]+-[^-]+"}[{{ interval }}])) > 0)
+    )

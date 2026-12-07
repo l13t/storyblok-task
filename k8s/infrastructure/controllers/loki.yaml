@@ -1,0 +1,91 @@
+# Application logs. Alloy (alloy.yaml) sends them here; Loki keeps them in S3
+# (terraform/60-observability/logs.tf) and deletes them after LOG_RETENTION.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: grafana
+  namespace: monitoring
+spec:
+  interval: 1h
+  url: https://grafana.github.io/helm-charts
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: loki
+  namespace: monitoring
+spec:
+  interval: 1h
+  dependsOn:
+    - name: kube-prometheus-stack # ServiceMonitor CRD
+  chart:
+    spec:
+      chart: loki
+      version: 7.7.0
+      sourceRef:
+        kind: HelmRepository
+        name: grafana
+  values:
+    deploymentMode: SimpleScalable
+    serviceAccount:
+      name: loki # EKS Pod Identity gives this account access to the bucket
+    loki:
+      auth_enabled: false # one tenant; only pods in the cluster can reach Loki
+      commonConfig:
+        replication_factor: 3
+      schemaConfig:
+        configs:
+          - from: "2026-12-01"
+            store: tsdb
+            object_store: s3
+            schema: v13
+            index: {prefix: index_, period: 24h}
+      storage:
+        type: s3
+        bucketNames:
+          chunks: ${LOKI_BUCKET}
+          ruler: ${LOKI_BUCKET}
+        s3:
+          region: ${AWS_REGION}
+      compactor:
+        retention_enabled: true
+        delete_request_store: s3
+      limits_config:
+        retention_period: ${LOG_RETENTION}
+        ingestion_rate_mb: 10
+        ingestion_burst_size_mb: 20
+    # All parts on the observability nodes (see terraform/50-eks/cluster.tf).
+    write:
+      replicas: 3
+      nodeSelector: {cloudnova.dev/pool: observability}
+      tolerations: [{key: cloudnova.dev/observability, operator: Equal, value: "true", effect: NoSchedule}]
+      resources:
+        requests: {cpu: 250m, memory: 1Gi}
+        limits: {memory: 1Gi}
+    read:
+      replicas: 2
+      nodeSelector: {cloudnova.dev/pool: observability}
+      tolerations: [{key: cloudnova.dev/observability, operator: Equal, value: "true", effect: NoSchedule}]
+      resources:
+        requests: {cpu: 250m, memory: 1Gi}
+        limits: {memory: 1Gi}
+    backend:
+      replicas: 2
+      nodeSelector: {cloudnova.dev/pool: observability}
+      tolerations: [{key: cloudnova.dev/observability, operator: Equal, value: "true", effect: NoSchedule}]
+      resources:
+        requests: {cpu: 100m, memory: 512Mi}
+        limits: {memory: 512Mi}
+    chunksCache:
+      allocatedMemory: 1024 # chart default is 8 GiB
+      nodeSelector: {cloudnova.dev/pool: observability}
+      tolerations: [{key: cloudnova.dev/observability, operator: Equal, value: "true", effect: NoSchedule}]
+    resultsCache:
+      allocatedMemory: 512
+      nodeSelector: {cloudnova.dev/pool: observability}
+      tolerations: [{key: cloudnova.dev/observability, operator: Equal, value: "true", effect: NoSchedule}]
+    gateway: {enabled: false} # Alloy writes to loki-write, queries go to loki-read
+    lokiCanary: {enabled: false}
+    test: {enabled: false}
+    monitoring:
+      serviceMonitor: {enabled: true}

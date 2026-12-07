@@ -1,0 +1,37 @@
+# Registers Envoy pods in the Terraform-managed ALB. It creates no load balancers.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: eks-charts
+  namespace: kube-system
+spec:
+  interval: 24h
+  url: https://aws.github.io/eks-charts
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: aws-load-balancer-controller
+  namespace: kube-system
+spec:
+  interval: 1h
+  chart:
+    spec:
+      chart: aws-load-balancer-controller
+      version: 3.7.1
+      sourceRef:
+        kind: HelmRepository
+        name: eks-charts
+  install:
+    crds: CreateReplace
+  upgrade:
+    crds: CreateReplace
+  values:
+    clusterName: ${CLUSTER_NAME}
+    region: ${AWS_REGION}
+    vpcId: ${VPC_ID}
+    serviceAccount:
+      name: aws-load-balancer-controller
+    enableServiceMutatorWebhook: false
+    nodeSelector:
+      cloudnova.dev/pool: platform

@@ -1,0 +1,73 @@
+# No replicas here: the HPA sets them, and Flagger scales this Deployment to zero
+# between releases. Live traffic goes to the worker-primary copy that Flagger creates.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: cloudnova
+spec:
+  progressDeadlineSeconds: 300
+  selector:
+    matchLabels: {app: worker}
+  template:
+    metadata:
+      labels:
+        app: worker
+        app.kubernetes.io/component: worker
+    spec:
+      serviceAccountName: worker
+      automountServiceAccountToken: false
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/component: worker}
+      terminationGracePeriodSeconds: 120 # finish the current job
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      nodeSelector:
+        cloudnova.dev/pool: app
+      tolerations:
+        - {key: cloudnova.dev/app, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: worker
+          image: cloudnova/worker # CI sets registry and digest
+          envFrom:
+            - configMapRef: {name: app-config}
+          env:
+            - {name: DB_USER, value: worker}
+            - {name: WORKER_HEARTBEAT_FILE, value: /tmp/worker-heartbeat}
+          ports:
+            - {name: metrics, containerPort: 9090}
+          # The worker touches the file after every queue poll. A stuck worker stops doing it.
+          readinessProbe:
+            exec:
+              command: [sh, -c, "find /tmp/worker-heartbeat -mmin -1 | grep -q ."]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: [sh, -c, "find /tmp/worker-heartbeat -mmin -1 | grep -q ."]
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests: {cpu: 500m, memory: 1Gi}
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: secrets, mountPath: /etc/cloudnova/secrets, readOnly: true}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: secrets
+          secret: {secretName: app-secrets}

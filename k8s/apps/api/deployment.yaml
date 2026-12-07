@@ -1,0 +1,71 @@
+# No replicas here: the HPA sets them, and Flagger scales this Deployment to zero
+# between releases. Live traffic goes to the api-primary copy that Flagger creates.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: cloudnova
+spec:
+  progressDeadlineSeconds: 300
+  selector:
+    matchLabels: {app: api}
+  template:
+    metadata:
+      labels:
+        app: api
+        app.kubernetes.io/component: api
+    spec:
+      serviceAccountName: api
+      automountServiceAccountToken: false
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {app.kubernetes.io/component: api}
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      nodeSelector:
+        cloudnova.dev/pool: app
+      tolerations:
+        - {key: cloudnova.dev/app, operator: Equal, value: "true", effect: NoSchedule}
+      containers:
+        - name: api
+          image: cloudnova/api # CI sets registry and digest
+          envFrom:
+            - configMapRef: {name: app-config}
+          env:
+            - {name: DB_USER, value: api}
+          ports:
+            - {name: http, containerPort: 8080}
+            - {name: metrics, containerPort: 9090}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 20
+            periodSeconds: 15
+          lifecycle:
+            preStop:
+              sleep: {seconds: 10} # let Envoy stop sending requests first
+          resources:
+            requests: {cpu: 500m, memory: 1Gi}
+            limits: {memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+            - {name: secrets, mountPath: /etc/cloudnova/secrets, readOnly: true}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: secrets
+          secret: {secretName: app-secrets}

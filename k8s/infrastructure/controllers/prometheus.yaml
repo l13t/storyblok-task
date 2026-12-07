@@ -1,0 +1,111 @@
+# Collects metrics for the canary checks and sends them to Amazon Managed Prometheus,
+# which stores them and runs the alerts (terraform/60-observability).
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: kube-prometheus-stack
+  namespace: monitoring
+spec:
+  interval: 1h
+  url: oci://ghcr.io/prometheus-community/charts/kube-prometheus-stack
+  ref:
+    tag: 94.5.0
+  layerSelector:
+    mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
+    operation: copy
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: kube-prometheus-stack
+  namespace: monitoring
+spec:
+  interval: 1h
+  chartRef:
+    kind: OCIRepository
+    name: kube-prometheus-stack
+  install:
+    crds: CreateReplace
+  upgrade:
+    crds: CreateReplace
+  values:
+    alertmanager: {enabled: false}
+    # Grafana to look at metrics and logs. No ingress: open it with
+    # kubectl -n monitoring port-forward svc/kube-prometheus-stack-grafana 3000:80
+    # The chart creates a random admin password in the Secret kube-prometheus-stack-grafana.
+    grafana:
+      enabled: true
+      nodeSelector:
+        cloudnova.dev/pool: platform
+      serviceAccount:
+        name: grafana # Pod Identity, may query Amazon Managed Prometheus (terraform/60-observability)
+      env:
+        GF_AUTH_SIGV4_AUTH_ENABLED: "true"
+      grafana.ini:
+        users: {allow_sign_up: false}
+        auth.anonymous: {enabled: false}
+      sidecar:
+        datasources:
+          alertmanager: {enabled: false}
+        dashboards:
+          searchNamespace: monitoring
+      # Default data source: Prometheus in the cluster (last 24 hours, the same data the canary checks see).
+      additionalDataSources:
+        - name: Amazon Managed Prometheus
+          uid: amp
+          type: prometheus
+          url: ${AMP_ENDPOINT}
+          jsonData:
+            httpMethod: POST
+            sigV4Auth: true
+            sigV4AuthType: default
+            sigV4Region: ${AWS_REGION}
+        - name: Loki
+          uid: loki
+          type: loki
+          url: http://loki-read.monitoring:3100
+          jsonData:
+            maxLines: 1000
+    defaultRules: {create: false}
+    # EKS runs these itself.
+    kubeControllerManager: {enabled: false}
+    kubeScheduler: {enabled: false}
+    kubeEtcd: {enabled: false}
+    kubeProxy: {enabled: false}
+    kube-state-metrics:
+      nodeSelector:
+        cloudnova.dev/pool: platform
+    prometheusOperator:
+      nodeSelector:
+        cloudnova.dev/pool: platform
+    prometheus:
+      serviceAccount:
+        name: prometheus
+      prometheusSpec:
+        replicas: 2
+        # One copy of each series in Amazon Managed Prometheus.
+        replicaExternalLabelName: __replica__
+        externalLabels:
+          cluster: ${CLUSTER_NAME}
+        retention: 24h
+        podMonitorSelectorNilUsesHelmValues: false
+        serviceMonitorSelectorNilUsesHelmValues: false
+        # Own nodes (see terraform/50-eks/cluster.tf); the two copies on different nodes.
+        nodeSelector:
+          cloudnova.dev/pool: observability
+        tolerations: [{key: cloudnova.dev/observability, operator: Equal, value: "true", effect: NoSchedule}]
+        podAntiAffinity: hard
+        # The disk keeps the WAL: after a restart Prometheus resends what AMP has not got yet.
+        storageSpec:
+          volumeClaimTemplate:
+            spec:
+              storageClassName: gp3
+              resources:
+                requests: {storage: 30Gi}
+        resources:
+          requests: {cpu: 500m, memory: 4Gi}
+          limits: {memory: 4Gi}
+        remoteWrite:
+          - url: ${AMP_ENDPOINT}api/v1/remote_write
+            sigv4:
+              region: ${AWS_REGION}

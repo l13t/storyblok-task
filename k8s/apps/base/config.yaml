@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: cloudnova
+data:
+  DB_HOST: ${DB_HOST}
+  DB_PORT: "5432"
+  DB_NAME: ${DB_NAME}
+  DB_AUTH: iam # the app asks AWS for a login token; DB_USER is set per Deployment
+  DB_SSLMODE: verify-full # IAM login works only over TLS
+  AWS_REGION: ${AWS_REGION}
+  REDIS_HOST: ${REDIS_HOST}
+  REDIS_PORT: "6379"
+  REDIS_TLS: "true"

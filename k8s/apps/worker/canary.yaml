@@ -1,0 +1,29 @@
+# The worker gets no web traffic, so there is nothing to split. Instead the new version
+# runs next to the old one for 10 minutes and both take jobs from the same queue.
+# If the new version fails jobs, it is scaled to zero and the old one continues.
+apiVersion: flagger.app/v1beta1
+kind: Canary
+metadata:
+  name: worker
+  namespace: cloudnova
+spec:
+  provider: kubernetes
+  targetRef: {apiVersion: apps/v1, kind: Deployment, name: worker}
+  autoscalerRef: {apiVersion: autoscaling/v2, kind: HorizontalPodAutoscaler, name: worker}
+  progressDeadlineSeconds: 600
+  service:
+    port: 9090
+    targetPort: metrics
+  analysis:
+    interval: 1m
+    threshold: 3
+    iterations: 10
+    metrics:
+      - name: job-failure-rate
+        templateRef: {name: job-failure-rate, namespace: flagger-system}
+        thresholdRange: {max: 5}
+        interval: 2m
+      - name: restarts
+        templateRef: {name: restarts, namespace: flagger-system}
+        thresholdRange: {max: 0}
+        interval: 2m

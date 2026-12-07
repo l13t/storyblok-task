@@ -1,0 +1,40 @@
+# Checks the Kubernetes manifests: they build, match the API schemas, and pass trivy.
+
+name: kubernetes
+
+on:
+  pull_request:
+    paths: ["k8s/**", ".tool-versions", ".github/scripts/validate-k8s.sh", ".github/workflows/kubernetes.yml"]
+  push:
+    branches: [main]
+    paths: ["k8s/**", ".tool-versions", ".github/scripts/validate-k8s.sh", ".github/workflows/kubernetes.yml"]
+
+permissions: {}
+
+concurrency:
+  group: kubernetes-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate:
+    name: kustomize / kubeconform / trivy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Tools and versions come from .tool-versions. The action checks the signature of mise itself;
+      # mise checks the checksums and signatures of each tool where the project publishes them.
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.11.15
+          install_args: kustomize kubeconform trivy
+
+      - name: Build and validate
+        run: .github/scripts/validate-k8s.sh
+
+      - name: trivy config
+        run: trivy config --severity HIGH,CRITICAL --exit-code 1 k8s

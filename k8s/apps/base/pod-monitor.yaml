@@ -1,0 +1,13 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: app
+  namespace: cloudnova
+spec:
+  selector:
+    matchExpressions:
+      - {key: app.kubernetes.io/component, operator: In, values: [api, worker]}
+  podTargetLabels: [app] # api = new version, api-primary = current version
+  podMetricsEndpoints:
+    - port: metrics
+      interval: 15s

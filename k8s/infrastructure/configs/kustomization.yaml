@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - karpenter-nodes.yaml
+  - gateway.yaml
+  - secret-store.yaml
+  - canary-metrics.yaml
+  - flux-monitor.yaml
+# Grafana dashboards. The Grafana sidecar loads ConfigMaps with this label.
+configMapGenerator:
+  - name: dashboard-cloudnova-release
+    namespace: monitoring
+    files: [dashboards/cloudnova-release.json]
+    options:
+      disableNameSuffixHash: true
+      labels: {grafana_dashboard: "1"}

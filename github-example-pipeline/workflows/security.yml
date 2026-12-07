@@ -1,0 +1,60 @@
+# Repo hygiene on every PR and on main: no committed secrets, no broken workflows.
+#
+# gitleaks runs as the CLI from mise, not gitleaks-action: the action needs a paid/free
+# license key for organisation repos, the CLI does not.
+
+name: security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # scan full history: a secret removed in a later commit is still leaked
+          persist-credentials: false
+
+      # Tools and versions come from .tool-versions. The action checks the signature of mise itself;
+      # mise checks the checksums and signatures of each tool where the project publishes them.
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.11.15
+          install_args: gitleaks
+
+      - name: Scan git history
+        run: gitleaks git . --redact --verbose --exit-code 1
+
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Tools and versions come from .tool-versions. The action checks the signature of mise itself;
+      # mise checks the checksums and signatures of each tool where the project publishes them.
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.11.15
+          install_args: actionlint
+
+      # shellcheck from the runner image checks the run: scripts.
+      - name: actionlint
+        run: actionlint

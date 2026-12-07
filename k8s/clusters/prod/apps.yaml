@@ -1,0 +1,105 @@
+# Namespace, secrets, config and network rules of the application.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: app-base
+  namespace: flux-system
+spec:
+  sourceRef:
+    kind: OCIRepository
+    name: flux-system
+  path: apps/base
+  dependsOn:
+    - name: configs
+  interval: 10m
+  retryInterval: 1m
+  timeout: 10m
+  prune: true
+  wait: true
+  postBuild:
+    substituteFrom:
+      - kind: ConfigMap
+        name: cluster-vars
+---
+# Database migration. It must succeed before any new version starts.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: migrations
+  namespace: flux-system
+spec:
+  sourceRef:
+    kind: OCIRepository
+    name: flux-system
+  path: apps/migrations
+  dependsOn:
+    - name: app-base
+  interval: 10m
+  retryInterval: 1m
+  timeout: 30m
+  prune: true
+  wait: true
+  postBuild:
+    substituteFrom:
+      - kind: ConfigMap
+        name: cluster-vars
+---
+# API canary.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: api
+  namespace: flux-system
+spec:
+  sourceRef:
+    kind: OCIRepository
+    name: flux-system
+  path: apps/api
+  dependsOn:
+    - name: migrations
+  interval: 10m
+  retryInterval: 1m
+  timeout: 40m
+  prune: true
+  wait: true
+  healthCheckExprs:
+    # Ready only after Flagger promoted the new version. A rollback counts as failure.
+    - apiVersion: flagger.app/v1beta1
+      kind: Canary
+      inProgress: status.conditions.filter(e, e.type == 'Promoted').all(e, e.status == 'Unknown')
+      failed: status.conditions.filter(e, e.type == 'Promoted').all(e, e.status == 'False')
+      current: status.conditions.filter(e, e.type == 'Promoted').all(e, e.status == 'True')
+  postBuild:
+    substituteFrom:
+      - kind: ConfigMap
+        name: cluster-vars
+---
+# The worker starts only after the api was promoted.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: worker
+  namespace: flux-system
+spec:
+  sourceRef:
+    kind: OCIRepository
+    name: flux-system
+  path: apps/worker
+  dependsOn:
+    - name: api
+  interval: 10m
+  retryInterval: 1m
+  timeout: 40m
+  prune: true
+  wait: true
+  healthCheckExprs:
+    # Ready only after Flagger promoted the new version. A rollback counts as failure.
+    - apiVersion: flagger.app/v1beta1
+      kind: Canary
+      inProgress: status.conditions.filter(e, e.type == 'Promoted').all(e, e.status == 'Unknown')
+      failed: status.conditions.filter(e, e.type == 'Promoted').all(e, e.status == 'False')
+      current: status.conditions.filter(e, e.type == 'Promoted').all(e, e.status == 'True')
+  postBuild:
+    substituteFrom:
+      - kind: ConfigMap
+        name: cluster-vars

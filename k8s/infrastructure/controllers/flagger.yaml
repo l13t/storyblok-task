@@ -1,0 +1,51 @@
+# Runs the canary: shifts traffic, checks metrics, promotes or rolls back.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: OCIRepository
+metadata:
+  name: flagger
+  namespace: flagger-system
+spec:
+  interval: 1h
+  url: oci://ghcr.io/fluxcd/charts/flagger
+  ref:
+    tag: 1.45.0
+  layerSelector:
+    mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
+    operation: copy
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: flagger
+  namespace: flagger-system
+spec:
+  interval: 1h
+  dependsOn:
+    - name: kube-prometheus-stack
+      namespace: monitoring
+  chartRef:
+    kind: OCIRepository
+    name: flagger
+  install:
+    crds: CreateReplace
+  upgrade:
+    crds: CreateReplace
+  values:
+    meshProvider: gatewayapi:v1
+    metricsServer: http://prometheus-operated.monitoring:9090
+    selectorLabels: app
+    # Canary state as metrics; the release workflow and the alerts read them.
+    podMonitor:
+      enabled: true
+      namespace: flagger-system
+    # The chart default does not meet the "restricted" pod security level of the namespace.
+    securityContext:
+      context:
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        runAsUser: 10001
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+        seccompProfile: {type: RuntimeDefault}
+    nodeSelector:
+      cloudnova.dev/pool: platform

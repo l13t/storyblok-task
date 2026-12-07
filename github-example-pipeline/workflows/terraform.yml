@@ -1,0 +1,244 @@
+# Terraform CI: static checks on every change, plan on pull requests.
+#
+#   detect ──► static (fmt, validate, tflint)  ─┐
+#          └─► trivy  (config scan → SARIF)    ─┴─► plan (PR only, one job per changed stack)
+#
+# Apply is manual today (an operator runs `terraform apply` per stack, in numeric order,
+# with the deploy role). The next step is Atlantis or Digger, so apply happens from the
+# reviewed PR plan with locking and an audit trail, instead of from a laptop.
+#
+# No AWS secrets: the plan job gets short-lived credentials through GitHub OIDC.
+# The plan role trusts `repo:<repo>:pull_request` only, so the plan job has no `environment:`
+# (an environment would change the OIDC `sub` claim and the trust would not match).
+#
+# Third-party actions are pinned to a full commit SHA: a tag can be moved by whoever
+# controls the action repo (tj-actions/changed-files, March 2025), a SHA cannot.
+
+name: terraform
+
+on:
+  pull_request:
+    paths:
+      - "terraform/**"
+      - ".tflint.hcl"
+      - ".tool-versions"
+      - ".github/workflows/terraform.yml"
+  push:
+    branches: [main]
+    paths:
+      - "terraform/**"
+      - ".tflint.hcl"
+      - ".tool-versions"
+      - ".github/workflows/terraform.yml"
+
+# Every job declares what it needs; nothing is granted by default.
+permissions: {}
+
+concurrency:
+  group: terraform-${{ github.ref }}
+  # A newer push to the same PR makes the old plan useless. On main, let runs finish.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TF_IN_AUTOMATION: "true"
+  AWS_REGION: eu-central-1
+
+jobs:
+  detect:
+    name: detect changed stacks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      stacks: ${{ steps.diff.outputs.stacks }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Changed stacks as JSON list
+        id: diff
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          base="${PR_BASE_SHA:-$PUSH_BEFORE_SHA}"
+          all=$(find terraform -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | jq -R . | jq -sc .)
+
+          # New branch, force push or unknown base: we cannot diff, so check everything.
+          if [[ -z "$base" || "$base" =~ ^0+$ ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            stacks="$all"
+          else
+            changed=$(git diff --name-only "$base" "$GITHUB_SHA")
+            # Shared lint config, tool versions or this workflow changed: every stack is affected.
+            if grep -qE '^(\.tflint\.hcl|\.tool-versions|\.github/workflows/terraform\.yml)$' <<<"$changed"; then
+              stacks="$all"
+            else
+              stacks=$( (grep -oE '^terraform/[^/]+/' <<<"$changed" || true) \
+                | cut -d/ -f2 | sort -u \
+                | while read -r s; do [[ -d "terraform/$s" ]] && echo "$s"; done \
+                | jq -R . | jq -sc .)
+            fi
+          fi
+
+          echo "stacks=$stacks" >> "$GITHUB_OUTPUT"
+          echo "Changed stacks: $stacks" >> "$GITHUB_STEP_SUMMARY"
+
+  static:
+    name: fmt / validate / tflint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Tools and versions come from .tool-versions. The action checks the signature of mise itself;
+      # mise checks the checksums and signatures of each tool where the project publishes them.
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.11.15
+          install_args: terraform tflint
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff terraform
+
+      # Validate all stacks, not only changed ones: it is cheap, and a stack can break
+      # when a stack it reads changes. One shared provider cache keeps it fast.
+      - name: terraform init -backend=false + validate
+        run: |
+          export TF_PLUGIN_CACHE_DIR="$RUNNER_TEMP/tf-plugin-cache"
+          mkdir -p "$TF_PLUGIN_CACHE_DIR"
+          for dir in terraform/*/; do
+            echo "::group::validate $dir"
+            terraform -chdir="$dir" init -backend=false -input=false
+            terraform -chdir="$dir" validate
+            echo "::endgroup::"
+          done
+
+      - name: tflint
+        env:
+          # Avoids GitHub API rate limits when tflint downloads the aws ruleset.
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          tflint --init --config="$PWD/.tflint.hcl"
+          for dir in terraform/*/; do
+            echo "::group::tflint $dir"
+            tflint --chdir="$dir" --config="$PWD/.tflint.hcl" --format=compact
+            echo "::endgroup::"
+          done
+
+  trivy:
+    name: trivy config scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # upload SARIF to code scanning
+      actions: read # needed by upload-sarif on private repos
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Tools and versions come from .tool-versions. The action checks the signature of mise itself;
+      # mise checks the checksums and signatures of each tool where the project publishes them.
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.11.15
+          install_args: trivy
+
+      # The SARIF holds only the severities that fail the job.
+      - name: trivy config
+        run: |
+          trivy config --severity HIGH,CRITICAL --exit-code 1 \
+            --format sarif --output trivy-config.sarif terraform
+
+      # Upload even when trivy failed the job, so findings show inline on the PR.
+      - name: Upload SARIF
+        if: always() && hashFiles('trivy-config.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy-config.sarif
+          category: trivy-config
+
+  plan:
+    name: plan ${{ matrix.stack }}
+    needs: [detect, static, trivy]
+    # PRs from forks get no OIDC token, so they stop at the static checks.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      needs.detect.outputs.stacks != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC token for the plan role
+    strategy:
+      fail-fast: false
+      matrix:
+        stack: ${{ fromJSON(needs.detect.outputs.stacks) }}
+    defaults:
+      run:
+        working-directory: terraform/${{ matrix.stack }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Tools and versions come from .tool-versions. The action checks the signature of mise itself;
+      # mise checks the checksums and signatures of each tool where the project publishes them.
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.11.15
+          install_args: terraform
+
+      - uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          role-session-name: tf-plan-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: terraform init
+        run: terraform init -input=false # backend settings live in the stack backend.tf
+
+      # -lock=true takes the S3 lockfile, so a plan never reads state mid-apply.
+      # The plan file is not uploaded as an artifact: it can contain secret values.
+      - name: terraform plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -input=false -lock=true -lock-timeout=5m -no-color \
+            -detailed-exitcode -out=tfplan
+          rc=$?
+          set -e
+          # 0 = no changes, 2 = changes, 1 = error
+          if [[ $rc -eq 1 ]]; then exit 1; fi
+          echo "has_changes=$([[ $rc -eq 2 ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Plan summary
+        env:
+          STACK: ${{ matrix.stack }}
+          HAS_CHANGES: ${{ steps.plan.outputs.has_changes }}
+        run: |
+          terraform show -no-color tfplan > plan.txt
+          {
+            echo "## terraform plan: \`$STACK\`"
+            if [[ "$HAS_CHANGES" == "true" ]]; then
+              grep -E '^Plan:|^Changes to Outputs' plan.txt || true
+              echo
+              echo '```'
+              # One line per resource action: the part a reviewer reads first.
+              grep -E '^  # ' plan.txt || true
+              echo '```'
+              echo "<details><summary>Full plan</summary>"
+              echo
+              echo '```'
+              head -c 60000 plan.txt  # step summary has a size limit
+              echo '```'
+              echo "</details>"
+            else
+              echo "No changes."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"

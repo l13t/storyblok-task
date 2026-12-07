@@ -1,0 +1,38 @@
+# 10% -> 20% -> 30% -> 50% -> 100%, three minutes each. Two failed checks and all traffic
+# returns to the old version, which kept running the whole time with its own image.
+apiVersion: flagger.app/v1beta1
+kind: Canary
+metadata:
+  name: api
+  namespace: cloudnova
+spec:
+  targetRef: {apiVersion: apps/v1, kind: Deployment, name: api}
+  autoscalerRef: {apiVersion: autoscaling/v2, kind: HorizontalPodAutoscaler, name: api}
+  progressDeadlineSeconds: 600
+  service:
+    port: 8080
+    targetPort: http
+    hosts: ["${API_HOSTNAME}"]
+    gatewayRefs:
+      - {name: public, namespace: envoy-gateway-system}
+  analysis:
+    interval: 3m
+    threshold: 2
+    stepWeights: [10, 20, 30, 50]
+    metrics:
+      - name: request-count # first: without traffic the other checks prove nothing
+        templateRef: {name: request-count, namespace: flagger-system}
+        thresholdRange: {min: 50}
+        interval: 3m
+      - name: error-rate
+        templateRef: {name: error-rate, namespace: flagger-system}
+        thresholdRange: {max: 2}
+        interval: 3m
+      - name: latency-p99
+        templateRef: {name: latency-p99, namespace: flagger-system}
+        thresholdRange: {max: 1}
+        interval: 3m
+      - name: restarts
+        templateRef: {name: restarts, namespace: flagger-system}
+        thresholdRange: {max: 0}
+        interval: 3m

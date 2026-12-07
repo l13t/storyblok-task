@@ -1,0 +1,56 @@
+# Runs before each new version. Only changes that the old code can live with (expand).
+# Also creates the api and worker database users if they are missing (see k8s/README.md).
+# Removing or renaming things (contract) ships in a later release.
+# No ttlSecondsAfterFinished: if the finished Job disappeared, Flux would run it again.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+  namespace: cloudnova
+  annotations:
+    # A Job cannot be edited, so Flux replaces it when the image changes.
+    kustomize.toolkit.fluxcd.io/force: enabled
+spec:
+  backoffLimit: 0 # a failed migration stops the release; a person looks at it
+  activeDeadlineSeconds: 1500
+  template:
+    metadata:
+      labels:
+        app: migrate
+        app.kubernetes.io/component: migrate
+    spec:
+      serviceAccountName: migrate
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      nodeSelector:
+        cloudnova.dev/pool: app
+      tolerations:
+        - {key: cloudnova.dev/app, operator: Equal, value: "true", effect: NoSchedule}
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: cloudnova/worker # CI sets registry and digest
+          command: ["migrate", "--expand-only"] # placeholder: the real CLI lives in the worker image
+          envFrom:
+            - configMapRef: {name: app-config}
+          env:
+            # Logs in as the master user. Reads the password from Secrets Manager with its own IAM role.
+            - {name: DB_AUTH, value: secrets-manager}
+            - {name: DB_MASTER_SECRET_ARN, value: "${DB_SECRET_ARN}"}
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {}
